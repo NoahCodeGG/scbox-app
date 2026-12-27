@@ -5,14 +5,12 @@ import { cancelAll, speak } from "../lib/speech";
 import { spokenText } from "../lib/sayVoice";
 import {
   dueStepIndices,
+  initialSpokenSet,
   nextStepIndex,
   previewSpokenSet,
+  RESTART_BACKSTEP_SEC,
+  scheduleKey,
 } from "../lib/schedule";
-
-/** A backwards jump in the in-game clock larger than this (seconds) means a new
- *  match started while we never left the live state (fast rematch, or a debounced
- *  reconnect that held the live snapshot). Real play only moves forward. */
-const RESTART_BACKSTEP_SEC = 5;
 
 /** UI state surfaced by the build-order voice hook. */
 export interface BuildOrderVoiceState {
@@ -22,6 +20,8 @@ export interface BuildOrderVoiceState {
   spokenCount: number;
   /** Readonly view of the spoken-step indices. */
   spoken: ReadonlySet<number>;
+  /** Last cue triggered by the clock, never by seeding a new schedule. */
+  lastTriggered: BuildStep | null;
 }
 
 /**
@@ -30,6 +30,7 @@ export interface BuildOrderVoiceState {
  * gates audio; `voiceRate` is passed to the Web Speech utterance.
  */
 export interface VoiceOptions {
+  filename?: string;
   voiceEnabled: boolean;
   voiceRate: number;
   leadTimeSecOverride: number | null;
@@ -37,7 +38,7 @@ export interface VoiceOptions {
 
 /** A live game we should be guiding: in a real (non-replay) match. */
 function isLiveGame(snapshot: GameSnapshot): boolean {
-  return snapshot.in_game && !snapshot.is_replay;
+  return snapshot.connected && snapshot.in_game && !snapshot.is_replay;
 }
 
 /**
@@ -60,8 +61,8 @@ export function effectiveOrder(
  *
  * `currentTime` is the interpolated in-game clock (see useInterpolatedClock);
  * cues are scheduled off it so they fire within ~100ms of `time - leadTimeSec`
- * rather than up to ~1s late. `snapshot` is still used for live/replay/result
- * gating only.
+ * rather than up to ~1s late. A new poll can arrive on the same render as a
+ * build change, so never seed behind the latest game poll.
  */
 export function useBuildOrderVoice(
   snapshot: GameSnapshot,
@@ -69,7 +70,7 @@ export function useBuildOrderVoice(
   currentTime: number,
   options: VoiceOptions,
 ): BuildOrderVoiceState {
-  const { voiceEnabled, voiceRate, leadTimeSecOverride } = options;
+  const { filename, voiceEnabled, voiceRate, leadTimeSecOverride } = options;
   // The order whose `leadTimeSec` reflects the user's override (or the build's
   // own value when null). Memoized so the effect's dependency is stable across
   // renders that don't change the order or the override.
@@ -78,12 +79,13 @@ export function useBuildOrderVoice(
     [order, leadTimeSecOverride],
   );
 
-  const [spoken, setSpoken] = useState<Set<number>>(() => new Set());
-  // Tracks whether we are mid-game so we only seed the spoken set once per game.
-  const activeRef = useRef(false);
-  // StrictMode guard: indices already passed to `speak` in this mounted
-  // lifetime, so a dev double-invoke of the effect cannot double-speak.
-  const spokenGuardRef = useRef<Set<number>>(new Set());
+  const key = useMemo(() => scheduleKey(order, filename), [order, filename]);
+  const [spoken, setSpoken] = useState<ReadonlySet<number>>(() => new Set());
+  const [lastTriggered, setLastTriggered] = useState<BuildStep | null>(null);
+  const activeRef = useRef<string | null>(null);
+  // Commit each guard before speaking, including under StrictMode. A build's
+  // indices are meaningful only within its own schedule and the current match.
+  const spokenGuardRef = useRef(new Map<string, ReadonlySet<number>>());
   // Last in-game clock seen while live. A large backwards jump means a new
   // match started without ever leaving the live state (see RESTART_BACKSTEP_SEC).
   const lastTimeRef = useRef(0);
@@ -93,11 +95,12 @@ export function useBuildOrderVoice(
 
     if (!live) {
       // Game end / replay / idle: reset and silence for a clean next game.
-      if (activeRef.current) {
-        activeRef.current = false;
-        spokenGuardRef.current = new Set();
+      if (activeRef.current !== null) {
+        activeRef.current = null;
+        spokenGuardRef.current.clear();
         cancelAll();
         setSpoken(new Set());
+        setLastTriggered(null);
       }
       lastTimeRef.current = 0;
       return;
@@ -105,40 +108,42 @@ export function useBuildOrderVoice(
 
     // New match while staying live: the in-game clock jumped backwards well past
     // any interpolation jitter, so reset and re-seed from scratch.
-    const restarted =
-      activeRef.current && currentTime < lastTimeRef.current - RESTART_BACKSTEP_SEC;
+    const time = Math.max(currentTime, snapshot.display_time);
+    const restarted = time < lastTimeRef.current - RESTART_BACKSTEP_SEC;
+    lastTimeRef.current = time;
 
-    if (!activeRef.current || restarted) {
-      // First live snapshot (or a fresh match): suppress steps whose trigger
-      // time already passed; previewSpokenSet returns empty at t<=0 so an
-      // opening (time-0) step is not wrongly pre-marked as spoken.
-      activeRef.current = true;
-      if (restarted) cancelAll();
-      const seeded = previewSpokenSet(scheduledOrder, currentTime);
-      spokenGuardRef.current = new Set(seeded);
+    if (activeRef.current !== key || restarted) {
+      const switching = activeRef.current !== null && !restarted;
+      // BuildPanel mounts both hooks, even when linear voice is disabled.
+      // Cancel their shared queue once before either can enqueue a new cue.
+      if (activeRef.current !== null) cancelAll();
+      if (restarted) spokenGuardRef.current.clear();
+      // Only a genuine start at zero may announce the opener. On a switch
+      // resume strictly after now, even if the clock is paused at zero.
+      const seeded = switching
+        ? initialSpokenSet(scheduledOrder, time, spokenGuardRef.current.get(key))
+        : previewSpokenSet(scheduledOrder, time);
+      activeRef.current = key;
+      spokenGuardRef.current.set(key, seeded);
       setSpoken(seeded);
-      lastTimeRef.current = currentTime;
+      setLastTriggered(null);
       return;
     }
 
-    lastTimeRef.current = currentTime;
-
-    const due = dueStepIndices(scheduledOrder, currentTime, spoken);
-    const toSpeak = due.filter((i) => !spokenGuardRef.current.has(i));
+    const guard = spokenGuardRef.current.get(key) ?? spoken;
+    const toSpeak = dueStepIndices(scheduledOrder, time, guard);
     if (toSpeak.length === 0) return;
 
+    const next = new Set([...guard, ...toSpeak]);
+    spokenGuardRef.current.set(key, next);
+    setSpoken(next);
+    setLastTriggered(scheduledOrder.steps[toSpeak[toSpeak.length - 1]]);
     for (const i of toSpeak) {
-      spokenGuardRef.current.add(i);
       // Voice off: still advance the spoken set (so the next-step display and
       // countdown progress), just skip the audio.
       if (voiceEnabled) speak(spokenText(scheduledOrder.steps[i]), voiceRate);
     }
-    setSpoken((prev) => {
-      const next = new Set(prev);
-      for (const i of toSpeak) next.add(i);
-      return next;
-    });
-  }, [snapshot, scheduledOrder, spoken, currentTime, voiceEnabled, voiceRate]);
+  }, [snapshot, key, scheduledOrder, spoken, currentTime, voiceEnabled, voiceRate]);
 
   // Cancel any in-flight speech if the component unmounts entirely.
   useEffect(() => () => cancelAll(), []);
@@ -148,5 +153,6 @@ export function useBuildOrderVoice(
     nextStep: nextIndex === null ? null : scheduledOrder.steps[nextIndex],
     spokenCount: spoken.size,
     spoken,
+    lastTriggered,
   };
 }

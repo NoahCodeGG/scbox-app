@@ -4,6 +4,24 @@
 
 import type { BuildOrder, RecurringCue } from "../types/build";
 
+/** A larger backwards jump is a new match, not interpolation jitter. */
+export const RESTART_BACKSTEP_SEC = 5;
+
+/**
+ * A reload can replace every object without changing the selected build.
+ * Distinguish files and edits to their cues, but keep progress on lead changes.
+ */
+export function scheduleKey(order: BuildOrder, filename?: string): string {
+  return JSON.stringify([
+    filename,
+    order.matchup,
+    order.race,
+    order.name,
+    order.steps,
+    order.recurring ?? [],
+  ]);
+}
+
 /** The `displayTime` at which step `i` should be announced. */
 export function triggerTime(order: BuildOrder, stepIndex: number): number {
   return order.steps[stepIndex].time - order.leadTimeSec;
@@ -36,8 +54,11 @@ export function dueStepIndices(
 export function initialSpokenSet(
   order: BuildOrder,
   displayTime: number,
+  previouslySpoken?: ReadonlySet<number>,
 ): Set<number> {
-  const spoken = new Set<number>();
+  // A shorter lead or a small pause correction must not revive an early cue
+  // when switching back to a build already used in this match.
+  const spoken = new Set(previouslySpoken);
   for (let i = 0; i < order.steps.length; i += 1) {
     if (displayTime >= triggerTime(order, i)) {
       spoken.add(i);
@@ -141,9 +162,22 @@ export function lastDueOccurrence(
   return k;
 }
 
+/** Seed each rule from game time and this same build's progress, if any. */
+export function initialRecurringOccurrences(
+  cues: readonly RecurringCue[],
+  displayTime: number,
+  leadTimeSec: number,
+  previouslyAnnounced: readonly number[] = [],
+): number[] {
+  return cues.map((cue, i) => {
+    const due = lastDueOccurrence(cue, displayTime, leadTimeSec) ?? -1;
+    return Math.max(previouslyAnnounced[i] ?? -1, due);
+  });
+}
+
 /**
- * The `displayTime` target of the next occurrence strictly after the latest
- * one already due at `displayTime`, or `null` if the cue is invalid or the next
+ * The `displayTime` target of the next occurrence after all due or previously
+ * announced occurrences, or `null` if the cue is invalid or the next
  * occurrence's target would exceed `endSec`. Drives the UI countdown ("注卵
  * -8s") — the value returned is the target clock time, not the announce time.
  */
@@ -151,10 +185,11 @@ export function nextRecurringTargetTime(
   cue: RecurringCue,
   displayTime: number,
   leadTimeSec: number,
+  lastAnnounced = -1,
 ): number | null {
   if (cue.intervalSec <= 0) return null;
   const last = lastDueOccurrence(cue, displayTime, leadTimeSec);
-  const nextK = last === null ? 0 : last + 1;
+  const nextK = Math.max(last ?? -1, lastAnnounced) + 1;
   const target = recurringTargetTime(cue, nextK);
   if (cue.endSec !== undefined && target > cue.endSec) return null;
   return target;

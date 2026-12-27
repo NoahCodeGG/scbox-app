@@ -323,6 +323,27 @@ describe("createSpeechQueue", () => {
 
     expect(spoken.map((c) => c.text)).toEqual(["a"]); // "b" never played
   });
+
+  it("starts the new build even if a cancelled utterance has not ended", async () => {
+    const { spoken, speakOne, releaseNext } = deferredSpeaker();
+    const queue = createSpeechQueue({ now: () => 0, speakOne });
+    const enqueue = (text: string) => queue.enqueue({ text, rate: 1, enqueuedAt: 0 });
+
+    enqueue("old");
+    enqueue("discarded");
+    queue.clear();
+    enqueue("new");
+    enqueue("next");
+    expect(spoken.map((cue) => cue.text)).toEqual(["old", "new"]);
+
+    releaseNext(); // Late completion from the cancelled build.
+    await Promise.resolve();
+    expect(spoken.map((cue) => cue.text)).toEqual(["old", "new"]);
+    releaseNext();
+    await Promise.resolve();
+    expect(spoken.map((cue) => cue.text)).toEqual(["old", "new", "next"]);
+    releaseNext();
+  });
 });
 
 describe("estimateDurationMs", () => {

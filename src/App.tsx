@@ -99,6 +99,7 @@ function MatchupLabel({ matchup }: { matchup: string }) {
 
 interface BuildPanelProps {
   build: BuildOrder;
+  filename: string;
   snapshot: GameSnapshot;
   currentTime: number;
   settings: Settings;
@@ -167,20 +168,22 @@ function RecurringRows({ cues }: { cues: RecurringRow[] }) {
  *
  * Shows up to 3 upcoming steps: the imminent one (highlighted, with countdown)
  * and the next two dimmed. A brief `firing` pulse plays on the imminent row
- * when the spoken set just grew (a cue announced).
+ * when the scheduler triggers a cue, never when skipping a backlog.
  */
 function BuildPanel({
   build,
+  filename,
   snapshot,
   currentTime,
   settings,
   onSpeakingChange,
 }: BuildPanelProps) {
-  const { spokenCount, spoken } = useBuildOrderVoice(
+  const { spoken, lastTriggered } = useBuildOrderVoice(
     snapshot,
     build,
     currentTime,
     {
+      filename,
       voiceEnabled: settings.voiceEnabled && settings.buildVoiceEnabled,
       voiceRate: settings.voiceRate,
       leadTimeSecOverride: settings.leadTimeSecOverride,
@@ -191,6 +194,7 @@ function BuildPanel({
   // linear build order, driven by their own independent voice toggle. The hook
   // must run unconditionally at the top of the component.
   const recurring = useRecurringCues(snapshot, build, currentTime, {
+    filename,
     voiceEnabled: settings.voiceEnabled && settings.recurringVoiceEnabled,
     voiceRate: settings.voiceRate,
     leadTimeSecOverride: settings.leadTimeSecOverride,
@@ -201,21 +205,23 @@ function BuildPanel({
   const effectiveLeadTime = settings.leadTimeSecOverride ?? build.leadTimeSec;
 
   // Pulse the imminent row + flag "speaking" briefly whenever a new cue fires.
-  const prevSpokenCountRef = useRef(spokenCount);
   const [firing, setFiring] = useState(false);
   useEffect(() => {
-    if (spokenCount > prevSpokenCountRef.current) {
-      setFiring(true);
-      onSpeakingChange(true);
-      const timer = setTimeout(() => {
-        setFiring(false);
-        onSpeakingChange(false);
-      }, 1200);
-      prevSpokenCountRef.current = spokenCount;
-      return () => clearTimeout(timer);
+    if (!lastTriggered) {
+      setFiring(false);
+      return;
     }
-    prevSpokenCountRef.current = spokenCount;
-  }, [spokenCount, onSpeakingChange]);
+    setFiring(true);
+    onSpeakingChange(true);
+    const timer = setTimeout(() => {
+      setFiring(false);
+      onSpeakingChange(false);
+    }, 1200);
+    return () => {
+      clearTimeout(timer);
+      onSpeakingChange(false);
+    };
+  }, [lastTriggered, onSpeakingChange]);
 
   const upcomingIndices = upcomingStepIndices(build, spoken, 3);
 
@@ -825,6 +831,7 @@ function App() {
 
               <BuildPanel
                 build={activeBuild}
+                filename={activeFilename}
                 snapshot={snapshot}
                 currentTime={currentTime}
                 settings={settings}

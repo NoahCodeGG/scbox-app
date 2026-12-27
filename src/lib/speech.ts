@@ -208,28 +208,29 @@ export interface SpeechQueue {
 /**
  * Build a serialized cue queue. One cue plays at a time (via `deps.speakOne`);
  * a cue older than `FRESHNESS_MS` when it reaches the front is dropped rather
- * than played late. `clear()` empties pending cues — the in-flight `speakOne`
- * resolves naturally and the pump then stops.
+ * than played late. `clear()` drops pending cues and detaches the old pump:
+ * a cancelled utterance may end late or never deliver a completion event.
  *
  * The internal array is mutated in place but never leaked, so callers see only
  * the immutable `enqueue`/`clear` contract.
  */
 export function createSpeechQueue(deps: SpeechQueueDeps): SpeechQueue {
   const queue: Cue[] = [];
-  let isPumping = false;
+  let activePump: symbol | null = null;
 
   async function pump(): Promise<void> {
-    if (isPumping) return;
-    isPumping = true;
+    if (activePump !== null) return;
+    const id = Symbol();
+    activePump = id;
     try {
-      while (queue.length > 0) {
+      while (activePump === id && queue.length > 0) {
         const cue = queue.shift();
         if (cue === undefined) break;
         if (deps.now() - cue.enqueuedAt > FRESHNESS_MS) continue; // drop stale
         await deps.speakOne(cue);
       }
     } finally {
-      isPumping = false;
+      if (activePump === id) activePump = null;
     }
   }
 
@@ -240,6 +241,7 @@ export function createSpeechQueue(deps: SpeechQueueDeps): SpeechQueue {
     },
     clear(): void {
       queue.length = 0;
+      activePump = null;
     },
   };
 }
