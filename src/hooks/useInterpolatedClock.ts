@@ -36,7 +36,9 @@ export function useInterpolatedClock(snapshot: GameSnapshot): number {
   });
   const prevDisplayTimeRef = useRef<number | null>(null);
 
-  const [current, setCurrent] = useState<number>(snapshot.display_time);
+  // No interpolated value survives an idle/replay period. The first live
+  // render must see its own poll before the re-anchor effect has run.
+  const [current, setCurrent] = useState<number | null>(null);
 
   // Update the anchor whenever a new snapshot arrives.
   useEffect(() => {
@@ -48,7 +50,7 @@ export function useInterpolatedClock(snapshot: GameSnapshot): number {
         paused: true,
       };
       prevDisplayTimeRef.current = null;
-      setCurrent(snapshot.display_time);
+      setCurrent(null);
       return;
     }
 
@@ -76,6 +78,7 @@ export function useInterpolatedClock(snapshot: GameSnapshot): number {
   useEffect(() => {
     const id = setInterval(() => {
       const anchor = anchorRef.current;
+      if (anchor.paused) return;
       setCurrent(
         interpolate({
           anchorDisplayTime: anchor.displayTime,
@@ -89,5 +92,5 @@ export function useInterpolatedClock(snapshot: GameSnapshot): number {
     return () => clearInterval(id);
   }, []);
 
-  return current;
+  return current ?? snapshot.display_time;
 }

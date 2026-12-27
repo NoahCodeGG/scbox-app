@@ -2,12 +2,14 @@ import { describe, expect, it } from "vitest";
 import type { BuildOrder, RecurringCue } from "../types/build";
 import {
   dueStepIndices,
+  initialRecurringOccurrences,
   initialSpokenSet,
   lastDueOccurrence,
   nextRecurringTargetTime,
   nextStepIndex,
   previewSpokenSet,
   recurringTargetTime,
+  scheduleKey,
   triggerTime,
   upcomingStepIndices,
 } from "./schedule";
@@ -23,6 +25,46 @@ const order: BuildOrder = {
     { time: 40, say: "精炼厂" }, // trigger at 36
   ],
 };
+
+describe("switching live builds", () => {
+  const second: BuildOrder = {
+    ...order,
+    steps: [{ time: 39, say: "已过" }, { time: 44, say: "兵营" }],
+  };
+
+  it("distinguishes files and changed rules, but not reloads or lead adjustments", () => {
+    const key = scheduleKey(order, "a.json");
+    expect(scheduleKey({ ...order, leadTimeSec: 0 }, "a.json")).toBe(key);
+    expect(scheduleKey(order, "b.json")).not.toBe(key);
+    expect(scheduleKey(second, "a.json")).not.toBe(key);
+    const rule = { startSec: 10, intervalSec: 15, say: "注卵" };
+    expect(scheduleKey({ ...order, recurring: [rule] })).not.toBe(
+      scheduleKey({ ...order, recurring: [{ ...rule, intervalSec: 20 }] }),
+    );
+  });
+
+  it("skips triggers through 00:35 and announces the 00:44 step at 00:40", () => {
+    const seeded = initialSpokenSet(second, 35);
+    expect([...seeded]).toEqual([0]);
+    expect(nextStepIndex(second, seeded)).toBe(1);
+    expect(dueStepIndices(second, 39.9, seeded)).toEqual([]);
+    expect(dueStepIndices(second, 40, seeded)).toEqual([1]);
+  });
+
+  it("keeps previously handled steps and occurrences past a shorter lead", () => {
+    const seen = initialSpokenSet(second, 40);
+    const later = { ...second, leadTimeSec: 0 };
+    const resumed = initialSpokenSet(later, 41, seen);
+    expect(dueStepIndices(later, 44, resumed)).toEqual([]);
+    const slow = { startSec: 44, intervalSec: 30, say: "注卵" };
+    const fast = { startSec: 14, intervalSec: 15, say: "菌毯" };
+    const first = initialRecurringOccurrences([slow], 40, 4);
+    expect(first).toEqual([0]);
+    expect(initialRecurringOccurrences([fast], 41, 0)).toEqual([1]);
+    const returned = initialRecurringOccurrences([slow], 41, 0, first);
+    expect(nextRecurringTargetTime(slow, 41, 0, returned[0])).toBe(74);
+  });
+});
 
 describe("triggerTime", () => {
   it("subtracts lead time from the step time", () => {

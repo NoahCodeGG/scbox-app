@@ -66,6 +66,45 @@ describe("useRecurringCues", () => {
     expect(result.current[0].nextTargetTime).toBe(130);
   });
 
+  it("seeds the new rule at 00:35 and restores the first rule on return", () => {
+    const other: BuildOrder = {
+      ...ORDER,
+      name: "second",
+      leadTimeSec: 0,
+      recurring: [{ say: "菌毯", startSec: 14, intervalSec: 15 }],
+    };
+    const { rerender, result } = renderHook(
+      ({ order, time }) => useRecurringCues(liveSnapshot(), order, time, VOICE_ON),
+      { initialProps: { order: ORDER, time: 35 } },
+    );
+
+    rerender({ order: other, time: 35 });
+    expect(result.current).toEqual([{ say: "菌毯", nextTargetTime: 44 }]);
+    expect(speakMock).not.toHaveBeenCalled();
+    rerender({ order: other, time: 44 });
+    rerender({ order: ORDER, time: 44 });
+    rerender({ order: ORDER, time: 96 });
+    expect(speakMock.mock.calls).toEqual([["菌毯", 1.2], ["注卵", 1.2]]);
+  });
+
+  it("keeps progress through an empty build, a shorter lead and pause jitter", () => {
+    const plain: BuildOrder = { ...ORDER, recurring: [] };
+    const { rerender, result } = renderHook(
+      ({ order, time, options }) => useRecurringCues(liveSnapshot(), order, time, options),
+      { initialProps: { order: ORDER, time: 95, options: VOICE_ON } },
+    );
+    rerender({ order: ORDER, time: 96, options: VOICE_ON });
+    rerender({ order: plain, time: 96, options: VOICE_ON });
+    expect(result.current).toEqual([]);
+    const options = { ...VOICE_ON, leadTimeSecOverride: 0 };
+    rerender({ order: ORDER, time: 95.9, options });
+    expect(result.current[0].nextTargetTime).toBe(130);
+    rerender({ order: ORDER, time: 100, options });
+    expect(speakMock).toHaveBeenCalledTimes(1);
+    rerender({ order: ORDER, time: 130, options });
+    expect(speakMock).toHaveBeenCalledTimes(2);
+  });
+
   it("advances by interval, firing each occurrence exactly once", () => {
     const { rerender } = renderHook(
       ({ time }) => useRecurringCues(liveSnapshot(), ORDER, time, VOICE_ON),

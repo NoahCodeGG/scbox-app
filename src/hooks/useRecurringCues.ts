@@ -3,12 +3,13 @@ import type { BuildOrder, RecurringCue } from "../types/build";
 import type { GameSnapshot } from "../types/sc2";
 import { cancelAll, speak } from "../lib/speech";
 import { spokenTextFor } from "../lib/sayVoice";
-import { lastDueOccurrence, nextRecurringTargetTime } from "../lib/schedule";
-
-/** A backwards jump in the in-game clock larger than this (seconds) means a new
- *  match started while we never left the live state. Kept in sync with the same
- *  constant in useBuildOrderVoice so both reset on a fast rematch. */
-const RESTART_BACKSTEP_SEC = 5;
+import {
+  initialRecurringOccurrences,
+  lastDueOccurrence,
+  nextRecurringTargetTime,
+  RESTART_BACKSTEP_SEC,
+  scheduleKey,
+} from "../lib/schedule";
 
 /** Per-rule UI state surfaced for the discipline-timer row. */
 export interface RecurringCueState {
@@ -28,6 +29,7 @@ export interface RecurringCueState {
  * build's own `leadTimeSec` when set).
  */
 export interface RecurringOptions {
+  filename?: string;
   voiceEnabled: boolean;
   voiceRate: number;
   leadTimeSecOverride: number | null;
@@ -35,7 +37,7 @@ export interface RecurringOptions {
 
 /** A live game we should be guiding: in a real (non-replay) match. */
 function isLiveGame(snapshot: GameSnapshot): boolean {
-  return snapshot.in_game && !snapshot.is_replay;
+  return snapshot.connected && snapshot.in_game && !snapshot.is_replay;
 }
 
 /**
@@ -60,7 +62,7 @@ export function useRecurringCues(
   currentTime: number,
   options: RecurringOptions,
 ): RecurringCueState[] {
-  const { voiceEnabled, voiceRate, leadTimeSecOverride } = options;
+  const { filename, voiceEnabled, voiceRate, leadTimeSecOverride } = options;
 
   // The cue list and effective lead time, memoized so the effect's deps are
   // stable across renders that don't change the order or the override.
@@ -73,69 +75,49 @@ export function useRecurringCues(
     [order.leadTimeSec, leadTimeSecOverride],
   );
 
-  // Last announced occurrence index per cue (keyed by array index). -1 means
-  // "nothing announced yet". Mutated in place via the ref; never leaked.
-  const announcedRef = useRef<number[]>([]);
-  // Tracks whether we are mid-game so we only seed once per game.
-  const activeRef = useRef(false);
-  // Last in-game clock seen while live; a large backwards jump = new match.
+  const key = useMemo(() => scheduleKey(order, filename), [order, filename]);
+  const live = isLiveGame(snapshot);
+  const time = Math.max(currentTime, snapshot.display_time);
+  // Equal-length lists can encode unrelated rules. Keep occurrence indices
+  // scoped to their build, including across a switch through an empty list.
+  const announcedRef = useRef(new Map<string, number[]>());
+  const activeRef = useRef<string | null>(null);
   const lastTimeRef = useRef(0);
 
-  // Re-seed the per-cue tracking array if the cue count changes (e.g. a
-  // different build loaded). Done in render so the effect always sees a
-  // correctly-sized array; it's an idempotent length sync, not a side effect.
-  if (announcedRef.current.length !== cues.length) {
-    announcedRef.current = cues.map(() => -1);
-  }
-
-  // Returned per-cue UI state is recomputed from the live clock on every render.
-  // The parent re-renders ~10x/sec as `currentTime` advances (useInterpolated
-  // clock), so the countdown stays fresh without any local state here — the
-  // effect below only owns side effects (speech) and the per-cue tracking refs.
-
+  const restarted = time < lastTimeRef.current - RESTART_BACKSTEP_SEC;
+  const previous = restarted ? undefined : announcedRef.current.get(key);
   useEffect(() => {
-    const live = isLiveGame(snapshot);
-
-    if (cues.length === 0) {
-      // No recurring rules: nothing to schedule, and nothing to reset.
-      return;
-    }
-
     if (!live) {
       // Game end / replay / idle: reset and silence for a clean next game.
-      if (activeRef.current) {
-        activeRef.current = false;
-        announcedRef.current = cues.map(() => -1);
-        cancelAll();
+      if (activeRef.current !== null) {
+        activeRef.current = null;
+        announcedRef.current.clear();
+        if (cues.length > 0) cancelAll();
       }
       lastTimeRef.current = 0;
       return;
     }
 
-    // New match while staying live: the clock jumped backwards past any jitter.
-    const restarted =
-      activeRef.current &&
-      currentTime < lastTimeRef.current - RESTART_BACKSTEP_SEC;
-
-    if (!activeRef.current || restarted) {
-      // First live frame (or fresh match): mark every occurrence already due as
-      // announced so a late connect / rematch doesn't replay the backlog.
-      activeRef.current = true;
-      if (restarted) cancelAll();
-      announcedRef.current = cues.map((cue) =>
-        lastDueOccurrence(cue, currentTime, leadTimeSec) ?? -1,
-      );
-      lastTimeRef.current = currentTime;
+    lastTimeRef.current = time;
+    if (activeRef.current !== key || restarted) {
+      // useBuildOrderVoice owns the shared queue on live build switches.
+      if (restarted) {
+        announcedRef.current.clear();
+        if (cues.length > 0) cancelAll();
+      }
+      activeRef.current = key;
+      const seeded = initialRecurringOccurrences(cues, time, leadTimeSec, previous);
+      announcedRef.current.set(key, seeded);
       return;
     }
 
-    lastTimeRef.current = currentTime;
-
     // Announce any newly-due occurrences for each cue (one speak per occurrence).
+    const progress = announcedRef.current.get(key);
+    if (!progress) return;
     cues.forEach((cue, i) => {
-      const last = lastDueOccurrence(cue, currentTime, leadTimeSec);
+      const last = lastDueOccurrence(cue, time, leadTimeSec);
       if (last === null) return;
-      const announced = announcedRef.current[i] ?? -1;
+      const announced = progress[i];
       if (last <= announced) return;
       if (voiceEnabled) {
         const text = spokenTextFor(cue.say, cue.sayAs);
@@ -143,18 +125,17 @@ export function useRecurringCues(
           speak(text, voiceRate);
         }
       }
-      announcedRef.current[i] = last;
+      progress[i] = last;
     });
-  }, [snapshot, cues, currentTime, leadTimeSec, voiceEnabled, voiceRate]);
+  }, [live, key, cues, time, restarted, previous, leadTimeSec, voiceEnabled, voiceRate]);
 
   // Cancel any in-flight speech if the component unmounts entirely.
   useEffect(() => () => cancelAll(), []);
 
-  const live = isLiveGame(snapshot);
-  return cues.map((cue) => ({
+  return cues.map((cue, i) => ({
     say: cue.say,
     nextTargetTime: live
-      ? nextRecurringTargetTime(cue, currentTime, leadTimeSec)
+      ? nextRecurringTargetTime(cue, time, leadTimeSec, previous?.[i])
       : null,
   }));
 }
